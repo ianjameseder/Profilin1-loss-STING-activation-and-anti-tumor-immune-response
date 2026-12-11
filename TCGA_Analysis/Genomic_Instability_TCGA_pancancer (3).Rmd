@@ -1,0 +1,299 @@
+---
+title: "Pan-cancer FGA vs PFN1 expression quartiles"
+output: html_document
+date: "2025-12-02"
+---
+
+```{r setup, include=FALSE}
+# install.packages(c("tidyverse", "readxl", "broom", "ggpubr", "car", "emmeans"))
+rm(list = ls())
+
+library(tidyverse)
+library(readxl)
+library(broom)
+library(ggpubr)
+library(car)      # Anova() for Type II sums of squares
+library(emmeans)  # adjusted marginal means + all pairwise contrasts
+```
+
+```{r load-data}
+##----------------------------------------------------------
+## 1) mRNA expression z-scores (PFN1)
+##----------------------------------------------------------
+
+expr_raw <- read.delim(
+  "mRNA expression z-scores relative to normal samples (log RNA seq V2 RSEM).txt",
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+expr <- expr_raw %>%
+  rename(sample_id = `SAMPLE_ID`) %>%
+  { setNames(., trimws(names(.))) } %>%
+  select(sample_id, PFN1 = PFN1)
+
+##----------------------------------------------------------
+## 2) Clinical data (FGA + covariates)
+##----------------------------------------------------------
+
+clin_raw <- read.delim(
+  "combined_study_clinical_data.tsv",
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+clin <- clin_raw %>%
+  rename(
+    sample_id   = `Sample ID`,
+    cancer_type = `Cancer Type`,
+    fga         = `Fraction Genome Altered`,
+    age         = `Diagnosis Age`,
+    sex         = `Sex`
+  ) %>%
+  select(sample_id, cancer_type, fga, age, sex)
+
+##----------------------------------------------------------
+## 3) Purity (IHC) from ncomms9971-s2.xlsx
+##----------------------------------------------------------
+
+purity_raw <- read_excel("ncomms9971-s2.xlsx")
+
+purity <- purity_raw %>%
+  rename(
+    sample_barcode = `Sample ID`,
+    purity_ihc     = IHC
+  ) %>%
+  select(sample_barcode, purity_ihc)
+```
+
+```{r harmonize-ids}
+harmonize_tcga_sample <- function(x) {
+  x <- as.character(x)
+  x <- trimws(x)
+  # keep first 15 characters (TCGA-XX-XXXX-YY)
+  substr(x, 1, 15)
+}
+
+expr   <- expr   %>% mutate(tcga_sample = harmonize_tcga_sample(sample_id))
+clin   <- clin   %>% mutate(tcga_sample = harmonize_tcga_sample(sample_id))
+purity <- purity %>% mutate(tcga_sample = harmonize_tcga_sample(sample_barcode))
+```
+
+```{r build-model-frame}
+df <- clin %>%
+  inner_join(expr %>% select(tcga_sample, PFN1), by = "tcga_sample") %>%
+  left_join(purity %>% select(tcga_sample, purity_ihc), by = "tcga_sample")
+
+df_model <- df %>%
+  filter(
+    !is.na(fga),
+    !is.na(PFN1),
+    !is.na(cancer_type),
+    !is.na(age),
+    !is.na(sex),
+    !is.na(purity_ihc)
+  ) %>%
+  mutate(
+    log10_fga   = log10(fga + 0.1),        # small offset for safety
+    PFN1_z      = as.numeric(scale(PFN1)),
+    cancer_type = as.factor(cancer_type),
+    sex         = as.factor(sex),
+    purity_ihc  = as.numeric(purity_ihc),
+    # Global (pan-cancer) PFN1 quartiles
+    PFN1_q      = factor(ntile(PFN1_z, 4), labels = paste0("Q", 1:4))
+  )
+
+nrow(df_model)
+```
+
+```{r partial-residuals}
+## Covariate-adjusted FGA: residuals from a model without PFN1,
+## i.e. FGA with cancer type, age, sex and purity regressed out.
+model_fga_no_pfn1 <- lm(
+  log10_fga ~ cancer_type + age + sex + purity_ihc,
+  data = df_model
+)
+
+df_model <- df_model %>%
+  mutate(
+    log10_fga_hat_no_pfn1 = predict(model_fga_no_pfn1, newdata = df_model),
+    partial_resid_pfn1    = log10_fga - log10_fga_hat_no_pfn1
+  )
+```
+
+```{r quartile-summary}
+df_model %>%
+  group_by(PFN1_q) %>%
+  summarise(
+    n            = n(),
+    median_fga   = median(fga, na.rm = TRUE),
+    mean_fga     = mean(fga, na.rm = TRUE),
+    median_resid = median(partial_resid_pfn1, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r sample-summary-file}
+##----------------------------------------------------------
+## Write sample counts to a text file + CSV
+##----------------------------------------------------------
+
+
+out_txt <- "pancancer_sample_summary.txt"
+out_csv <- "pancancer_sample_counts_by_subtype.csv"
+
+n_joined  <- nrow(df)         # after joining expression + clinical + purity
+n_total   <- nrow(df_model)   # after dropping incomplete rows
+n_dropped <- n_joined - n_total
+
+subtype_counts <- df_model %>%
+  count(cancer_type, name = "n_samples") %>%
+  mutate(percent = round(100 * n_samples / n_total, 1)) %>%
+  arrange(desc(n_samples))
+
+quartile_counts <- df_model %>%
+  count(cancer_type, PFN1_q) %>%
+  pivot_wider(names_from = PFN1_q, values_from = n, values_fill = 0) %>%
+  arrange(cancer_type)
+
+summary_lines <- c(
+  "Pan-cancer analysis: Fraction Genome Altered vs PFN1 expression quartiles",
+  paste0("Generated: ", Sys.time()),
+  "",
+  paste0("Samples after joining expression + clinical + purity: ", n_joined),
+  paste0("Samples dropped for missing FGA / PFN1 / cancer type / age / sex / purity: ", n_dropped),
+  paste0("SAMPLES ANALYZED: ", n_total),
+  paste0("Cancer types represented: ", n_distinct(df_model$cancer_type)),
+  "",
+  "Samples per cancer type:",
+  capture.output(print(as.data.frame(subtype_counts), row.names = FALSE)),
+  "",
+  "Samples per cancer type x PFN1 quartile:",
+  capture.output(print(as.data.frame(quartile_counts), row.names = FALSE))
+)
+
+writeLines(summary_lines, out_txt)
+write.csv(subtype_counts, out_csv, row.names = FALSE)
+
+cat(summary_lines, sep = "\n")
+```
+
+```{r plot-raw-fga, fig.width = 7, fig.height = 5}
+## Raw FGA across pan-cancer PFN1 quartiles
+ggplot(df_model, aes(x = PFN1_q, y = fga, fill = PFN1_q)) +
+  geom_boxplot(width = 0.55, outlier.shape = NA, color = "black", alpha = 0.8) +
+  geom_jitter(aes(color = PFN1_q), width = 0.15, alpha = 0.25, size = 0.8) +
+  scale_fill_brewer(palette = "PuOr") +
+  scale_color_brewer(palette = "PuOr") +
+  labs(
+    x = "PFN1 expression quartile (pan-cancer)",
+    y = "Fraction Genome Altered",
+    title = "FGA across pan-cancer PFN1 expression quartiles"
+  ) +
+  stat_compare_means(method = "anova", label = "p.format") +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 16, hjust = 0.5),
+    axis.title         = element_text(face = "bold"),
+    axis.text.x        = element_text(size = 12),
+    legend.position    = "none",
+    panel.grid.minor   = element_blank(),
+    panel.grid.major.x = element_blank()
+  )
+```
+
+```{r plot-adjusted-fga, fig.width = 7, fig.height = 5}
+## Covariate-adjusted FGA (partial residuals) across the same quartiles
+## (stat_compare_means removed -- no p-value annotation on the figure)
+p_adj_fga <- ggplot(df_model, aes(x = PFN1_q, y = partial_resid_pfn1, fill = PFN1_q)) +
+  geom_boxplot(width = 0.55, outlier.shape = NA, color = "black", alpha = 0.8) +
+  geom_jitter(aes(color = PFN1_q), width = 0.15, alpha = 0.25, size = 0.8) +
+  scale_fill_brewer(palette = "PuOr") +
+  scale_color_brewer(palette = "PuOr") +
+  labs(
+    x = "PFN1 expression quartile (pan-cancer)",
+    y = "Adjusted log10(FGA) (partial residuals)",
+    title = "Adjusted FGA across pan-cancer PFN1 expression quartiles"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 16, hjust = 0.5),
+    axis.title         = element_text(face = "bold"),
+    axis.text.x        = element_text(size = 12),
+    legend.position    = "none",
+    panel.grid.minor   = element_blank(),
+    panel.grid.major.x = element_blank()
+  )
+
+p_adj_fga
+```
+
+```{r export-adjusted-fga-png}
+##----------------------------------------------------------
+## Export the covariate-adjusted FGA figure at 600 ppi
+## 7 x 5 in at 600 ppi -> 4200 x 3000 px
+##----------------------------------------------------------
+
+png_device <- if (requireNamespace("ragg", quietly = TRUE)) {
+  ragg::agg_png            # best text/antialiasing; install.packages("ragg")
+} else if (capabilities("cairo")) {
+  function(filename, width, height, res, ...)
+    grDevices::png(filename, width = width, height = height, res = res,
+                   units = "in", type = "cairo", ...)
+} else {
+  "png"                    # fall back to ggsave's default
+}
+
+ggsave(
+  filename   = "Adjusted_FGA_vs_PFN1_quartiles_600dpi.png",
+  plot       = p_adj_fga,
+  device     = png_device,
+  width      = 7,
+  height     = 5,
+  units      = "in",
+  dpi        = 600,
+  bg         = "white"
+)
+
+normalizePath("Adjusted_FGA_vs_PFN1_quartiles_600dpi.png")
+```
+
+```{r quartile-tests}
+model_q <- lm(
+  log10_fga ~ PFN1_q + cancer_type + age + sex + purity_ihc,
+  data = df_model
+)
+
+##----------------------------------------------------------
+## 1) Omnibus test: do the four quartile means differ at all?
+##----------------------------------------------------------
+## Type II sums of squares, so the 3-df test for PFN1_q is adjusted for
+## cancer_type, age, sex and purity. Note: anova(model_q) would instead give
+## SEQUENTIAL (Type I) SS, and because PFN1_q is the first term in the formula
+## its SS would be computed BEFORE the covariates enter -- i.e. unadjusted.
+
+car::Anova(model_q, type = 2)
+
+##----------------------------------------------------------
+## 2) Covariate-adjusted marginal mean FGA per quartile
+##----------------------------------------------------------
+
+
+emm_q <- emmeans(model_q, ~ PFN1_q, weights = "proportional")
+emm_q
+
+##----------------------------------------------------------
+## 3) ALL SIX pairwise comparisons between quartiles
+##----------------------------------------------------------
+## Q1-Q2, Q1-Q3, Q1-Q4, Q2-Q3, Q2-Q4, Q3-Q4, Tukey-adjusted for multiplicity.
+## Estimates are differences in log10(FGA); 10^estimate is the fold-change
+## in FGA.
+
+pairwise_q <- pairs(emm_q, adjust = "tukey")
+
+summary(pairwise_q, infer = c(TRUE, TRUE)) %>%
+  as.data.frame() %>%
+  mutate(fold_change = 10^estimate)
+
+tidy(model_q, conf.int = TRUE) %>% filter(grepl("^PFN1_q", term))
+```

@@ -1,0 +1,11 @@
+Pan-cancer analysis: Fraction Genome Altered vs PFN1 expression quartiles
+Generated: 2026-12-10 18:01:27.131763
+
+Samples after joining expression + clinical + purity: 11027
+Samples dropped for missing FGA / PFN1 / cancer type / age / sex / purity: 4827
+SAMPLES ANALYZED: 6200
+Cancer types represented: 11
+
+Samples per cancer type:
+
+Samples per cancer type x PFN1 quartile:

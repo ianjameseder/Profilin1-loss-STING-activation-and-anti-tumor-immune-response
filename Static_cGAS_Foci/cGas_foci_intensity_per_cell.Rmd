@@ -1,0 +1,772 @@
+---
+title: "cGAS foci intensity relative to total cGAS intensity per cell"
+subtitle: "Control vs KO, gated on the top x% of cytoplasmic cGAS expressers"
+author: ""
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: paged
+params:
+  cells_csv: "MyExpt_Cells.csv"
+  foci_csv: "MyExpt_cGas_foci.csv"
+  cyto_csv: "MyExpt_Cytoplasm.csv"    # optional; only needed for compartment "cytoplasm"
+  channel: "CorrcGas"
+  out_csv: "cGas_foci_ratio_per_cell.csv"
+  expression_compartment: "cytoplasm" # "cytoplasm" (Cells minus Nuclei) or "cell" (whole cell)
+  expression_metric: "mean"           # "mean" (concentration) or "integrated" (total)
+  top_pct: 0.1                        # EDIT HERE: keep the brightest 20% of expressers; NA = off
+  trim_low: 0                         # used only when top_pct is NA
+  trim_high: 1                        # used only when top_pct is NA
+  trim_scope: "group"                 # "group", "image" or "all"
+  min_cells_for_trim: 10              # strata smaller than this are left untrimmed
+  export_gated_only: TRUE             # TRUE = write only cells that pass the gate to out_csv
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.width = 7, fig.height = 4.5, dpi = 150
+)
+
+needed <- c("dplyr", "tidyr", "ggplot2", "knitr")
+missing <- needed[!vapply(needed, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing)) {
+  stop("Install missing packages first: install.packages(c('",
+       paste(missing, collapse = "', '"), "'))")
+}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+stopifnot(params$expression_metric %in% c("mean", "integrated"))
+stopifnot(params$expression_compartment %in% c("cytoplasm", "cell"))
+stopifnot(params$trim_scope %in% c("group", "image", "all"))
+# YAML may hand these over as strings, so coerce rather than assume.
+export_gated_only <- isTRUE(as.logical(params$export_gated_only))
+
+# The gate is expressed as a quantile window regardless of how it was specified.
+# top_pct is the headline control: "keep the brightest x% of expressers", i.e.
+# a one-sided gate from the (1 - x) quantile upwards. Setting top_pct to NA (or
+# leaving it out) falls back to the two-sided trim_low/trim_high window.
+top_pct <- params$top_pct
+if (is.null(top_pct) || length(top_pct) != 1 ||
+    (is.character(top_pct) && trimws(toupper(top_pct)) %in% c("", "NA", "NONE", "OFF"))) {
+  top_pct <- NA_real_
+} else {
+  top_pct <- suppressWarnings(as.numeric(top_pct))
+  if (is.na(top_pct)) stop("top_pct must be a number between 0 and 1, or NA.")
+  # Accept 20 as shorthand for 20%.
+  if (top_pct > 1 && top_pct <= 100) top_pct <- top_pct / 100
+}
+
+if (!is.na(top_pct)) {
+  stopifnot(top_pct > 0, top_pct <= 1)
+  gate_low  <- 1 - top_pct
+  gate_high <- 1
+  gate_label <- paste0("top ", signif(100 * top_pct, 3), "% of expressers")
+} else {
+  gate_low  <- params$trim_low
+  gate_high <- params$trim_high
+  gate_label <- paste0(gate_low * 100, "-", gate_high * 100, "th percentile")
+}
+stopifnot(gate_low >= 0, gate_high <= 1, gate_low < gate_high)
+```
+
+# EDIT HERE: group assignment
+
+Images are assigned to a group by the four-digit ID in the cGAS filename
+(`Process_4602-RFP.tif` -> 4602). Ranges are inclusive and must not overlap.
+
+```{r group-definitions}
+group_definitions <- data.frame(
+  group = c("Control", "KO"),
+  from  = c(4671, 4681),
+  to    = c(4680, 4694),
+  stringsAsFactors = FALSE
+)
+
+knitr::kable(group_definitions, caption = "Image ID ranges per group")
+```
+
+# What this does
+
+CellProfiler exports one row per object per table. `Cells` holds the whole-cell
+cGAS measurements; `cGas_foci` holds one row per focus, tied back to its cell by
+`Parent_Cells`. Object numbers restart in every image, so foci are matched to
+cells on the **pair** (`ImageNumber`, `ObjectNumber`), never on `ObjectNumber`
+alone.
+
+Two per-cell ratios are calculated, because "foci intensity per total intensity"
+can reasonably mean either:
+
+| Metric | Formula | Reading |
+|---|---|---|
+| `foci_fraction_of_total` | sum of foci *integrated* intensity / cell *integrated* intensity | what fraction of the cell's total cGAS signal sits inside foci (0-1) |
+| `foci_mean_enrichment` | mean of foci *mean* intensities / cell *mean* intensity | how many fold brighter a focus is than the cell average |
+
+Cells are then gated on cGAS expression (`r gate_label`, measured as
+`r params$expression_metric` intensity in the `r params$expression_compartment`
+and computed within `r params$trim_scope`) and the retained cells are compared
+between Control and KO. Only the cells that pass the gate are written to
+`r params$out_csv` when `export_gated_only` is `TRUE`.
+
+# Load data
+
+```{r load}
+cells <- read.csv(params$cells_csv, stringsAsFactors = FALSE, check.names = TRUE)
+foci  <- read.csv(params$foci_csv,  stringsAsFactors = FALSE, check.names = TRUE)
+
+cat("Cells table: ", nrow(cells), " rows\n", sep = "")
+cat("Foci table:  ", nrow(foci),  " rows\n", sep = "")
+
+# The cytoplasmic gate needs a Cytoplasm object export (in CellProfiler,
+# Cells minus Nuclei via IdentifyTertiaryObjects). If it is absent the gate
+# falls back to whole-cell intensity rather than failing, but the fallback is
+# announced loudly because it changes what the gate selects: whole-cell values
+# include nuclear cGAS, so a cell with bright nuclear and dim cytoplasmic cGAS
+# can pass a whole-cell gate it would fail on cytoplasm alone.
+use_cytoplasm <- identical(params$expression_compartment, "cytoplasm")
+cyto <- NULL
+
+if (use_cytoplasm) {
+  if (file.exists(params$cyto_csv)) {
+    cyto <- read.csv(params$cyto_csv, stringsAsFactors = FALSE, check.names = TRUE)
+    cat("Cytoplasm table: ", nrow(cyto), " rows\n", sep = "")
+  } else {
+    use_cytoplasm <- FALSE
+    cat("\n*** WARNING - ", params$cyto_csv, " not found. ***\n",
+        "The expression gate will use WHOLE-CELL intensity instead of cytoplasmic.\n",
+        "Export a Cytoplasm object from CellProfiler, or set\n",
+        "expression_compartment: \"cell\" to make this explicit.\n\n", sep = "")
+  }
+}
+
+# Column names are built from the channel so the script survives a re-run
+# on a differently named channel (e.g. "cGas" instead of "CorrcGas").
+col_integrated <- paste0("Intensity_IntegratedIntensity_", params$channel)
+col_mean       <- paste0("Intensity_MeanIntensity_",       params$channel)
+
+stopifnot(all(c(col_integrated, col_mean) %in% names(cells)))
+stopifnot(all(c(col_integrated, col_mean) %in% names(foci)))
+
+# Parent link and CellProfiler's own child count, located rather than hard-coded.
+parent_col   <- grep("^Parent_", names(foci), value = TRUE)[1]
+children_col <- grep("^Children_.*_Count$", names(cells), value = TRUE)[1]
+cat("Parent column in foci table:   ", parent_col, "\n", sep = "")
+cat("Children count column in cells:", children_col, "\n", sep = "")
+
+# Cytoplasm objects carry Parent_Cells, so the cytoplasm of cell 7 is tied to
+# cell 7 explicitly rather than by assuming the object numbers line up.
+cyto_parent_col <- NULL
+if (use_cytoplasm) {
+  stopifnot(all(c(col_integrated, col_mean) %in% names(cyto)))
+  cyto_parent_col <- grep("^Parent_Cells$", names(cyto), value = TRUE)[1]
+  if (is.na(cyto_parent_col)) {
+    cyto_parent_col <- grep("^Parent_", names(cyto), value = TRUE)[1]
+  }
+  if (is.na(cyto_parent_col)) {
+    cyto_parent_col <- "ObjectNumber"
+    cat("No Parent_ column in the cytoplasm table; matching on ObjectNumber.\n")
+  }
+  cat("Parent column in cytoplasm table:", cyto_parent_col, "\n", sep = "")
+}
+```
+
+# Tidy the two tables
+
+```{r tidy}
+cells_slim <- cells %>%
+  transmute(
+    ImageNumber,
+    CellNumber      = ObjectNumber,
+    Image           = if ("FileName_cGas" %in% names(cells)) FileName_cGas else NA_character_,
+    n_foci_cp       = .data[[children_col]],
+    cell_integrated = .data[[col_integrated]],
+    cell_mean       = .data[[col_mean]]
+  )
+
+foci_slim <- foci %>%
+  transmute(
+    ImageNumber,
+    FocusNumber     = ObjectNumber,
+    CellNumber      = .data[[parent_col]],
+    foci_integrated = .data[[col_integrated]],
+    foci_mean       = .data[[col_mean]]
+  )
+
+cyto_slim <- if (use_cytoplasm) {
+  cyto %>%
+    transmute(
+      ImageNumber,
+      CellNumber      = .data[[cyto_parent_col]],
+      cyto_integrated = .data[[col_integrated]],
+      cyto_mean       = .data[[col_mean]]
+    ) %>%
+    filter(CellNumber > 0)
+} else {
+  NULL
+}
+
+# Foci with Parent == 0 were segmented outside every cell, so they belong to no
+# cell and are dropped. Keeping them would break the count check below.
+n_orphan <- sum(foci_slim$CellNumber == 0)
+cat("Foci not assigned to a cell (Parent == 0), dropped: ", n_orphan, "\n", sep = "")
+
+foci_slim <- foci_slim %>% filter(CellNumber > 0)
+```
+
+# Aggregate foci per cell and assign groups
+
+```{r aggregate}
+foci_per_cell <- foci_slim %>%
+  group_by(ImageNumber, CellNumber) %>%
+  summarise(
+    n_foci               = n(),
+    foci_integrated_sum  = sum(foci_integrated),
+    foci_integrated_mean = mean(foci_integrated),
+    foci_mean_of_means   = mean(foci_mean),
+    .groups = "drop"
+  )
+
+# Four-digit image ID from the filename; falls back to ImageNumber if the
+# filename column is absent.
+extract_image_id <- function(x) {
+  m   <- regexpr("[0-9]{4}", x)
+  ok  <- as.vector(m) > 0
+  out <- rep(NA_integer_, length(x))
+  out[ok] <- as.integer(regmatches(x, m))
+  out
+}
+
+assign_group <- function(id) {
+  if (is.na(id)) return(NA_character_)
+  hit <- which(id >= group_definitions$from & id <= group_definitions$to)
+  if (length(hit) == 0) return(NA_character_)
+  if (length(hit) > 1) {
+    stop("Image ID ", id, " falls in more than one range. Fix group_definitions.")
+  }
+  group_definitions$group[hit]
+}
+
+cells_joined <- cells_slim %>%
+  left_join(foci_per_cell, by = c("ImageNumber", "CellNumber"))
+
+if (use_cytoplasm) {
+  # One cytoplasm per cell is expected; more than one means the parent
+  # relationship is not what this assumes, so stop rather than silently
+  # duplicating cells.
+  dupes <- cyto_slim %>% count(ImageNumber, CellNumber) %>% filter(n > 1)
+  if (nrow(dupes) > 0) {
+    stop("More than one cytoplasm object maps to the same cell in ",
+         nrow(dupes), " cases. Check the ", cyto_parent_col, " column.")
+  }
+  cells_joined <- cells_joined %>%
+    left_join(cyto_slim, by = c("ImageNumber", "CellNumber"))
+  n_no_cyto <- sum(is.na(cells_joined$cyto_mean))
+  cat("Cells with no matching cytoplasm object: ", n_no_cyto, " of ",
+      nrow(cells_joined), "\n", sep = "")
+} else {
+  cells_joined <- cells_joined %>%
+    mutate(cyto_integrated = NA_real_, cyto_mean = NA_real_)
+}
+
+per_cell <- cells_joined %>%
+  mutate(
+    image_id = if (all(is.na(Image))) ImageNumber else extract_image_id(Image),
+    group    = vapply(image_id, assign_group, character(1)),
+    group    = factor(group, levels = group_definitions$group),
+
+    n_foci              = replace_na(n_foci, 0L),
+    foci_integrated_sum = replace_na(foci_integrated_sum, 0),
+
+    # Main metric: share of the cell's total cGAS signal located in foci.
+    # 0 for a cell with no foci; NA if the cell's own intensity is 0.
+    foci_fraction_of_total = if_else(cell_integrated > 0,
+                                     foci_integrated_sum / cell_integrated,
+                                     NA_real_),
+
+    # Fold enrichment of focus brightness over the cell average.
+    # Undefined (NA) for cells with no foci, rather than 0.
+    foci_mean_enrichment = if_else(n_foci > 0 & cell_mean > 0,
+                                   foci_mean_of_means / cell_mean,
+                                   NA_real_),
+
+    has_foci = n_foci > 0
+  ) %>%
+  arrange(image_id, CellNumber)
+```
+
+## QC: join integrity and group coverage
+
+```{r qc}
+# 1. Does the parent join reproduce CellProfiler's own child counts?
+qc_counts <- per_cell %>% filter(n_foci != n_foci_cp)
+if (nrow(qc_counts) == 0) {
+  cat("OK - foci counts from the join match", children_col, "for all",
+      nrow(per_cell), "cells.\n")
+} else {
+  cat("MISMATCH in", nrow(qc_counts), "cells - inspect the parent relationship.\n")
+  knitr::kable(qc_counts)
+}
+
+#stopifnot(all(per_cell$foci_fraction_of_total <= 1, na.rm = TRUE))
+
+# 2. Every image assigned to exactly one group?
+unassigned <- per_cell %>% filter(is.na(group)) %>% distinct(image_id)
+if (nrow(unassigned) > 0) {
+  cat("\nWARNING - image IDs not covered by group_definitions: ",
+      paste(unassigned$image_id, collapse = ", "),
+      "\nThese cells are excluded from all group comparisons.\n", sep = "")
+}
+
+# 3. Which images ended up in which group?
+knitr::kable(per_cell %>% filter(!is.na(group)) %>% count(group, image_id, name = "n_cells"),
+             caption = "Images per group, as assigned")
+
+empty_groups <- setdiff(group_definitions$group,
+                        as.character(unique(na.omit(per_cell$group))))
+if (length(empty_groups) > 0) {
+  cat("\nWARNING - no images found for: ", paste(empty_groups, collapse = ", "),
+      "\nGroup comparisons below will be skipped. Add the missing CellProfiler",
+      "\nexport (or correct the ID ranges) before interpreting anything.\n", sep = "")
+}
+```
+
+# Expression gate: keep the top x% of cytoplasmic cGAS expressers
+
+The gate keeps the **`r gate_label`** by cGAS signal, measured as
+`r params$expression_metric` intensity in the
+`r if (use_cytoplasm) "cytoplasm (Cells minus Nuclei)" else "whole cell"`.
+With top_pct set to `r if (is.na(top_pct)) "NA" else top_pct`, the cut sits at
+the `r signif(gate_low * 100, 3)`th percentile and everything above it is kept;
+set `top_pct: NA` to go back to the two-sided `trim_low`/`trim_high` window
+instead.
+
+Restricting the analysis to high expressers keeps the foci/total ratio away
+from the regime where it is a quotient of two near-background numbers. The cost
+is that the gate is not a correction but a change of population: the result
+describes cGAS-high cells only, so it has to be reported that way and applied
+identically to every condition.
+
+Gating on cytoplasmic rather than whole-cell intensity selects on the pool the
+foci actually form in, and does not credit a cell for nuclear cGAS. The ratio
+metrics themselves are unchanged and still use whole-cell denominators.
+
+`trim_scope` decides the population the percentiles come from:
+
+- `"group"` (default) - one cut per condition, pooling its images. Reads the
+  gate literally as "the top x% of expressers within this condition", but
+  assumes staining and exposure are comparable across images within a group.
+  Note that each condition then keeps the same *proportion* of its cells, not
+  cells above a common intensity.
+- `"image"` - one cut per image, which absorbs field-to-field staining
+  variation but needs enough cells per image to estimate a percentile.
+- `"all"` - a single cut across the whole experiment. Avoid when Control and KO
+  differ in expression, since it would preferentially gate out one group.
+
+Strata with fewer than `min_cells_for_trim` (`r params$min_cells_for_trim`)
+cells are left ungated and flagged, because a percentile estimated from a
+handful of cells keeps or drops near-arbitrary objects.
+
+```{r expression-gate}
+strata <- switch(params$trim_scope,
+                 group = "group",
+                 image = "image_id",
+                 all   = character(0))
+
+add_gate <- function(df, strata) {
+  if (length(strata) > 0) df <- group_by(df, across(all_of(strata)))
+  df %>%
+    mutate(
+      n_in_stratum = n(),
+      cut_low  = quantile(cgas_expression, gate_low,  na.rm = TRUE, names = FALSE),
+      cut_high = quantile(cgas_expression, gate_high, na.rm = TRUE, names = FALSE),
+      gate_applied = n_in_stratum >= params$min_cells_for_trim,
+      keep = (!gate_applied | (cgas_expression >= cut_low & cgas_expression <= cut_high)) &
+             !is.na(cgas_expression)
+    ) %>%
+    ungroup()
+}
+
+# Which column the gate reads: compartment x metric. A cell with no matching
+# cytoplasm object gets NA here and is dropped by the gate rather than being
+# quietly treated as a low expresser.
+expression_col <- if (use_cytoplasm) {
+  paste0("cyto_", params$expression_metric)
+} else {
+  paste0("cell_", params$expression_metric)
+}
+stopifnot(expression_col %in% names(per_cell))
+cat("Gating on column: ", expression_col, "\n", sep = "")
+
+per_cell <- per_cell %>%
+  mutate(
+    cgas_expression        = .data[[expression_col]],
+    expression_source      = expression_col,
+    expression_compartment = if (use_cytoplasm) "cytoplasm" else "cell"
+  ) %>%
+  add_gate(strata)
+
+# A single readable label for whichever stratum the cuts were computed in.
+per_cell$stratum <- if (length(strata) == 0) {
+  "all cells"
+} else {
+  do.call(paste, c(lapply(strata, function(s) as.character(per_cell[[s]])),
+                   list(sep = " | ")))
+}
+
+# Everything downstream uses the gated set.
+per_cell_f <- per_cell %>% filter(keep)
+
+cat("Gate: ", gate_label,
+    "\nCompartment: ", if (use_cytoplasm) "cytoplasm" else "whole cell",
+    "\nExpression metric: ", params$expression_metric,
+    "\nScope: ", params$trim_scope,
+    "\nCells in:  ", nrow(per_cell),
+    "\nCells kept:", nrow(per_cell_f),
+    " (", round(100 * nrow(per_cell_f) / nrow(per_cell), 1), "%)\n", sep = "")
+
+# With scope "group" the kept percentage should land near top_pct in every
+# stratum large enough to gate; a large gap means many NA expression values.
+if (!is.na(top_pct)) {
+  n_na_expr <- sum(is.na(per_cell$cgas_expression))
+  if (n_na_expr > 0) {
+    cat("Cells dropped for having no expression value (NA): ", n_na_expr, "\n", sep = "")
+  }
+}
+```
+
+## Where the cuts fell, and what they removed
+
+```{r gate-diagnostics}
+gate_tbl <- per_cell %>%
+  group_by(stratum) %>%
+  summarise(
+    n_cells        = n(),
+    gate_applied   = first(gate_applied),
+    cut_low        = signif(first(cut_low), 3),
+    cut_high       = signif(first(cut_high), 3),
+    n_removed_low  = sum(!keep & cgas_expression < cut_low,  na.rm = TRUE),
+    n_removed_high = sum(!keep & cgas_expression > cut_high, na.rm = TRUE),
+    n_removed_na   = sum(is.na(cgas_expression)),
+    n_kept         = sum(keep),
+    .groups = "drop"
+  )
+knitr::kable(gate_tbl, caption = "Gate thresholds and cells removed per stratum")
+
+if (any(!per_cell$gate_applied)) {
+  cat("\nNOTE - no gate applied in these strata (fewer than ",
+      params$min_cells_for_trim, " cells):\n", sep = "")
+  print(as.data.frame(per_cell %>% filter(!gate_applied) %>%
+                        distinct(stratum, n_in_stratum)))
+}
+
+# Did the gate take out cells that carried foci? This matters: if foci form
+# preferentially in high expressers, an upper cut can remove the signal.
+removed_with_foci <- per_cell %>% filter(!keep, has_foci)
+cat("\nFoci-positive cells removed by the gate: ", nrow(removed_with_foci),
+    " of ", sum(per_cell$has_foci), "\n", sep = "")
+if (nrow(removed_with_foci) > 0) {
+  knitr::kable(
+    removed_with_foci %>%
+      transmute(group, image_id, CellNumber, n_foci,
+                cgas_expression = signif(cgas_expression, 3),
+                foci_fraction_of_total = round(foci_fraction_of_total, 4)),
+    caption = "Foci-positive cells excluded - check before accepting the gate")
+}
+```
+
+```{r gate-plot, fig.height=4}
+ggplot(per_cell, aes(x = factor(image_id), y = cgas_expression)) +
+  geom_jitter(aes(colour = keep, shape = has_foci), width = 0.14, height = 0,
+              size = 2.5, alpha = 0.9) +
+  geom_errorbar(data = distinct(per_cell, image_id, group, cut_low, cut_high),
+                aes(x = factor(image_id), ymin = cut_low, ymax = cut_high),
+                inherit.aes = FALSE, width = 0.55, colour = "grey30",
+                linewidth = 0.4) +
+  facet_grid(~ group, scales = "free_x", space = "free_x") +
+  scale_colour_manual(values = c(`TRUE` = "#2E6F8E", `FALSE` = "grey72"),
+                      labels = c("removed", "kept"), name = NULL) +
+  scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 17),
+                     labels = c("no foci", "foci present"), name = NULL) +
+  labs(x = "Image ID",
+       y = paste0("cGAS ", params$expression_metric, " intensity (",
+                  if (use_cytoplasm) "cytoplasm" else "whole cell", ")"),
+       title = "Expression gate",
+       subtitle = paste0("Kept: ", gate_label, "; bars span the ",
+                         signif(gate_low * 100, 3), "-",
+                         signif(gate_high * 100, 3), "th percentile window (",
+                         params$trim_scope, " scope)")) +
+  theme_bw(base_size = 11) +
+  theme(panel.grid.minor = element_blank())
+```
+
+## Effect of the gate on the group means
+
+```{r gate-impact}
+sem <- function(x) sd(x, na.rm = TRUE) / sqrt(sum(!is.na(x)))
+
+summarise_set <- function(df, label) {
+  df %>%
+    filter(!is.na(group)) %>%
+    group_by(group) %>%
+    summarise(
+      dataset = label,
+      n_cells = n(),
+      pct_foci_positive = 100 * mean(has_foci),
+      mean_fraction_all = mean(foci_fraction_of_total, na.rm = TRUE),
+      sem_fraction_all  = sem(foci_fraction_of_total),
+      mean_fraction_positive = mean(foci_fraction_of_total[has_foci], na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+
+bind_rows(summarise_set(per_cell, "ungated"),
+          summarise_set(per_cell_f, "gated")) %>%
+  select(dataset, everything()) %>%
+  arrange(group, dataset) %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 3))) %>%
+  knitr::kable(caption = "Ungated vs gated - report this so the gate's effect is visible")
+```
+
+# Per-cell results (gated)
+
+```{r table-foci-positive}
+per_cell_f %>%
+  filter(has_foci) %>%
+  transmute(
+    group, image_id, CellNumber, n_foci,
+    cgas_expression     = signif(cgas_expression, 3),
+    foci_integrated_sum = round(foci_integrated_sum, 3),
+    cell_integrated     = round(cell_integrated, 3),
+    foci_fraction_of_total = round(foci_fraction_of_total, 4),
+    foci_mean_of_means  = signif(foci_mean_of_means, 3),
+    cell_mean           = signif(cell_mean, 3),
+    foci_mean_enrichment = round(foci_mean_enrichment, 2)
+  ) %>%
+  knitr::kable(caption = "Gated cells containing at least one cGAS focus")
+```
+
+# Summaries (gated)
+
+Cells with no foci contribute a genuine `foci_fraction_of_total` of 0, so
+whether they are included changes the mean substantially. Both versions are
+reported; state which one a figure uses in its legend.
+
+```{r summary-per-image}
+per_image <- per_cell_f %>%
+  filter(!is.na(group)) %>%
+  group_by(group, image_id) %>%
+  summarise(
+    n_cells         = n(),
+    n_foci_positive = sum(has_foci),
+    pct_foci_positive = 100 * mean(has_foci),
+    total_foci      = sum(n_foci),
+    mean_fraction_all      = mean(foci_fraction_of_total, na.rm = TRUE),
+    mean_fraction_positive = mean(foci_fraction_of_total[has_foci], na.rm = TRUE),
+    mean_enrichment        = mean(foci_mean_enrichment, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+per_image %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 3))) %>%
+  knitr::kable(caption = "Per-image summary (the unit of biological replication)")
+```
+
+```{r summary-per-group}
+per_cell_f %>%
+  filter(!is.na(group)) %>%
+  group_by(group) %>%
+  summarise(
+    n_images        = n_distinct(image_id),
+    n_cells         = n(),
+    n_foci_positive = sum(has_foci),
+    pct_foci_positive = 100 * mean(has_foci),
+    total_foci      = sum(n_foci),
+    mean_fraction_all      = mean(foci_fraction_of_total, na.rm = TRUE),
+    sem_fraction_all       = sem(foci_fraction_of_total),
+    mean_fraction_positive = mean(foci_fraction_of_total[has_foci], na.rm = TRUE),
+    sem_fraction_positive  = sem(foci_fraction_of_total[has_foci]),
+    mean_enrichment        = mean(foci_mean_enrichment, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 3))) %>%
+  knitr::kable(caption = "Control vs KO summary, gated cells")
+```
+
+# Control vs KO comparison
+
+Cells within one image are not independent replicates, so the primary test runs
+on per-image means (n = images per group); the cell-level test is shown only as
+a descriptive check. Tests are skipped automatically if a group is missing or
+too small.
+
+```{r stats-image-level}
+groups_present <- as.character(unique(na.omit(per_cell_f$group)))
+img_n <- per_image %>% count(group, name = "n_images")
+
+if (length(groups_present) == 2 && all(img_n$n_images >= 2)) {
+  cat("Per-image means, Control vs KO\n\n")
+  print(wilcox.test(mean_fraction_all ~ group, data = per_image, exact = FALSE))
+  print(t.test(mean_fraction_all ~ group, data = per_image))
+  cat("\nPercentage of foci-positive cells per image\n\n")
+  print(wilcox.test(pct_foci_positive ~ group, data = per_image, exact = FALSE))
+} else {
+  cat("Skipped: need both groups with at least 2 images each.\n")
+  print(img_n)
+}
+```
+
+```{r stats-cell-level}
+if (length(groups_present) == 2) {
+  d <- per_cell_f %>% filter(!is.na(group)) %>% droplevels()
+  cat("Cell-level test (descriptive only - cells are pseudo-replicates)\n\n")
+  print(wilcox.test(foci_fraction_of_total ~ group, data = d, exact = FALSE))
+
+  tab <- table(d$group, d$has_foci)
+  if (all(dim(tab) == c(2, 2))) {
+    cat("\nFoci-positive vs foci-negative cells by group\n\n")
+    print(tab)
+    print(fisher.test(tab))
+  }
+} else {
+  cat("Skipped: only one group present in the gated data.\n")
+}
+```
+
+# Plots (gated)
+
+```{r plot-group, fig.height=4.8}
+plot_df <- per_cell_f %>% filter(!is.na(group))
+
+# Superplot: cells coloured by image, per-image means as large outlined points,
+# so the group difference is judged on replicates rather than on cell counts.
+ggplot(plot_df, aes(x = group, y = foci_fraction_of_total)) +
+  geom_boxplot(outlier.shape = NA, width = 0.5, fill = "grey95", colour = "grey45") +
+  geom_jitter(aes(colour = factor(image_id), size = n_foci),
+              width = 0.16, height = 0, alpha = 0.7) +
+  stat_summary(fun = mean, geom = "point", shape = 95, size = 14, colour = "black") +
+  geom_point(data = per_image, aes(y = mean_fraction_all, fill = factor(image_id)),
+             shape = 21, size = 4.2, stroke = 0.7, colour = "black") +
+  scale_size_continuous(range = c(1.4, 4), name = "foci / cell") +
+  labs(x = NULL, y = "Foci cGAS signal / total cell cGAS signal",
+       colour = "Image", fill = "Image mean",
+       title = "Fraction of cellular cGAS intensity within foci",
+       subtitle = "Gated cells; small points = cells, outlined points = image means, bar = group mean") +
+  theme_classic(base_size = 11)
+```
+
+```{r plot-positive-fraction, fig.height=3.6}
+ggplot(per_image, aes(x = group, y = pct_foci_positive)) +
+  geom_col(data = per_image %>% group_by(group) %>%
+             summarise(pct_foci_positive = mean(pct_foci_positive), .groups = "drop"),
+           width = 0.55, fill = "grey88", colour = "grey40") +
+  geom_point(aes(colour = factor(image_id)), size = 3, alpha = 0.9) +
+  labs(x = NULL, y = "% of cells with >= 1 focus", colour = "Image",
+       title = "Prevalence of cGAS foci",
+       subtitle = "Bars = group mean of image values") +
+  theme_classic(base_size = 11)
+```
+
+```{r plot-enrichment, fig.height=3.6}
+pos <- filter(plot_df, has_foci)
+
+if (nrow(pos) > 0) {
+  ggplot(pos, aes(x = group, y = foci_mean_enrichment)) +
+    geom_boxplot(outlier.shape = NA, width = 0.45, fill = "grey95", colour = "grey45") +
+    geom_jitter(aes(colour = factor(image_id)), width = 0.12, height = 0,
+                size = 2.6, alpha = 0.9) +
+    geom_hline(yintercept = 1, linetype = "dashed", colour = "grey40") +
+    labs(x = NULL, y = "Mean foci intensity / mean cell intensity (fold)",
+         colour = "Image",
+         title = "Foci brightness relative to the cell average",
+         subtitle = "Foci-positive gated cells; dashed line = no enrichment") +
+    theme_classic(base_size = 11)
+} else {
+  cat("No foci-positive cells left after gating.\n")
+}
+```
+
+# Export
+
+With `export_gated_only: TRUE` only the cells that pass the expression gate are
+written, so the CSV matches the figures and tables above row for row. The cut
+values, the stratum and the `keep` flag travel with each row anyway, so the gate
+stays auditable downstream. Set `export_gated_only: FALSE` to write every cell,
+which is the version to keep if the gate might be revisited without re-running
+CellProfiler.
+
+```{r export}
+out_cols <- c("group", "image_id", "ImageNumber", "CellNumber", "Image", "n_foci",
+              "foci_integrated_sum", "foci_integrated_mean", "foci_mean_of_means",
+              "cell_integrated", "cell_mean", "cyto_integrated", "cyto_mean",
+              "foci_fraction_of_total", "foci_mean_enrichment", "has_foci",
+              "expression_compartment", "expression_source", "cgas_expression",
+              "stratum", "n_in_stratum", "cut_low", "cut_high", "gate_applied", "keep")
+
+out_df <- if (export_gated_only) per_cell_f else per_cell
+out <- out_df %>% select(all_of(out_cols))
+
+if (nrow(out) == 0) {
+  cat("WARNING - no cells passed the gate, so the CSV is headers only.\n")
+}
+
+write.csv(out, params$out_csv, row.names = FALSE)
+
+cat("Wrote ", params$out_csv, ": ", nrow(out), " rows\n", sep = "")
+cat(if (export_gated_only) {
+      paste0("Gated cells only (", gate_label, ", ",
+             if (use_cytoplasm) "cytoplasmic" else "whole-cell",
+             " ", params$expression_metric, " intensity, ",
+             params$trim_scope, " scope).\n",
+             nrow(per_cell) - nrow(per_cell_f), " of ", nrow(per_cell),
+             " cells were excluded and are not in the file.\n")
+    } else {
+      paste0("All cells, gated or not; ", sum(out$keep),
+             " have keep = TRUE.\n")
+    })
+```
+
+# Notes on interpretation
+
+- `foci_fraction_of_total` uses integrated (summed) intensity on both sides, so
+  it is area-weighted and bounded by 1: "how much of this cell's cGAS is in
+  foci".
+- `foci_mean_enrichment` uses mean intensities and so is independent of focus
+  size: "how much brighter is a focus than its cell".
+- Foci and cell intensities come from the same corrected channel, so the ratio
+  cancels illumination correction and exposure and is comparable across images
+  and groups. Pointing `params$channel` at a raw channel breaks that.
+- Cells with no foci are kept with a fraction of 0 and an enrichment of `NA`,
+  so averaged enrichment only ever uses foci-positive cells.
+- The expression gate is an analysis choice, not a correction: it changes the
+  population being described. Report the ungated/gated table above alongside any
+  gated result, and keep the gate identical across conditions.
+- `mean` gates on cGAS concentration and is insensitive to cell size;
+  `integrated` gates on total cGAS per object and will preferentially keep large
+  cells. Pick one and state it.
+- The cytoplasmic gate needs a Cytoplasm object (Cells minus Nuclei) exported
+  from CellProfiler. Its intensity columns must come from the same channel as
+  everything else, or the gate is measuring something other than the analysis.
+  If the file is missing the script falls back to whole-cell values and says so
+  at the top of the Load section - check that line before trusting the numbers.
+- A top-x% gate is one-sided, so bright artefacts (saturated pixels, debris,
+  incompletely segmented doublets) are now the cells most likely to survive.
+  Scan the gate plot for outliers at the top of the kept range; if they are
+  present, cap the upper end by setting `top_pct: NA` and using `trim_low` /
+  `trim_high` instead, e.g. 0.8 and 0.99.
+- With `trim_scope: "group"` each condition keeps its own top x%, which is the
+  usual intent but means the two groups are gated at different absolute
+  intensities. In a cGAS-KO line the whole-cell signal is near background, so
+  its "top 20%" is still the brightest slice of noise. Compare `cut_low` between
+  the Control and KO rows of the gate table: if they differ by a lot, consider
+  one common threshold (`trim_scope: "all"`, or hard-coded cuts) and say which
+  was used.
+
+```{r session}
+sessionInfo()
+```

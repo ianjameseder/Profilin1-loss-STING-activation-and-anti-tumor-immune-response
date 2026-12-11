@@ -1,0 +1,12 @@
+"cancer_type","n_samples","percent"
+"Breast Cancer",1073,17.3
+"Non-Small Cell Lung Cancer",941,15.2
+"Colorectal Cancer",579,9.3
+"Endometrial Cancer",512,8.3
+"Head and Neck Cancer",508,8.2
+"Renal Clear Cell Carcinoma",505,8.1
+"Thyroid Cancer",495,8
+"Prostate Cancer",481,7.8
+"Bladder Cancer",403,6.5
+"Hepatobiliary Cancer",360,5.8
+"Renal Non-Clear Cell Carcinoma",343,5.5
