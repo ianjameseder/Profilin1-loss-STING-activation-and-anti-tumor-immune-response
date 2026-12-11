@@ -1,4 +1,4 @@
-This repository contains the image analysis pipelines, clinical data analysis scripts, and transcriptomic analysis scripts used in:
+This repository contains the image analysis pipelines, and clinical data analysis scripts used in:
 
 
 Eder I, Baghaei M, Maurya S, Yu V, Wilson E, Tuan S-Y, Kashkoush A, Liu J-J, Liu S, Luo J, Storkus WJ, Roy P. Profilin-1 Deficiency Activates STING to Drive T Cell-Mediated Anti-Tumor Immunity in Breast Cancer.
